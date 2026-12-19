@@ -369,8 +369,35 @@ impl<R: Clone + PartialEq> ApplicationScroll<R> {
                 changed <= 2 && overlay(base, &rows[at])
             });
             if !keep {
-                // An unrelated redraw is not evidence of scrolling.
-                self.motion = None;
+                // Very fast input can replace every row between two frames.
+                // While the same region is already moving that way, let the
+                // new rows follow the old ones instead of snapping.
+                let region = layer.region.clone();
+                let direction = self.intent.filter(|(_, deadline)| now <= *deadline)
+                    .map_or(0, |(direction, _)| direction);
+                let follows = rows.len() == self.previous.len()
+                    && direction as f64 * layer.offset_rows > 0.0
+                    && (0..rows.len()).all(|at| region.contains(&at) || rows[at] == self.previous[at])
+                    && region.clone().filter(|&at| rows[at] != self.previous[at] && anchor(&rows[at]).is_some()).take(3).count() == 3;
+                let limit = region.len() as isize - 1;
+                self.motion = follows.then(|| {
+                    let (old, new) = (&self.previous[region.clone()], &rows[region.clone()]);
+                    let buffer: Vec<R> = if direction < 0 {
+                        new.iter().chain(&old[1..]).cloned().collect()
+                    } else {
+                        old[..old.len() - 1].iter().chain(new).cloned().collect()
+                    };
+                    let offset = (direction * limit) as f64;
+                    Motion {
+                        layer: Layer {
+                            first_row: region.start as isize - if direction > 0 { limit } else { 0 },
+                            region,
+                            rows: buffer.into(),
+                            offset_rows: offset,
+                        },
+                        animation: ScrollAnimation::new(offset, 0.0, 0.0, now),
+                    }
+                });
             } else if !recolored.is_empty() {
                 let mut buffer = layer.rows.to_vec();
                 for (index, at) in recolored {
@@ -715,6 +742,39 @@ mod tests {
                 }
             }
             assert!(s.layer(ms(2 + 7 * 16 + 160)).is_none());
+        }
+    }
+
+    #[test]
+    fn a_jump_past_the_screen_continues_only_an_active_scroll() {
+        for (wheel, step) in [(3, -3isize), (-3, 3)] {
+            let mut s = started();
+            s.wheel(wheel, ms(1));
+            s.update(&frame((100 + step) as usize), ms(2), key);
+            let far = frame((100 + step * 15) as usize);
+            s.wheel(wheel, ms(18));
+            assert!(s.update(&far, ms(18), key).is_none());
+            let layer = s.layer(ms(18)).unwrap();
+            assert_eq!((layer.region.clone(), layer.offset_rows), (1..13, 11.0 * step.signum() as f64));
+            for y in 1..13 {
+                assert_eq!(layer.rows[(y as isize - layer.first_row) as usize], far[y]);
+            }
+            let needed = if step < 0 { 1..24 } else { -10..13 };
+            assert_eq!(layer.first_row..layer.first_row + layer.rows.len() as isize, needed);
+            assert!(s.layer(ms(178)).is_none());
+
+            // Without an active scroll, or when fixed rows change too, it is another view.
+            let mut s = started();
+            s.wheel(wheel, ms(1));
+            s.update(&far, ms(2), key);
+            assert!(s.layer(ms(2)).is_none());
+            let mut s = started();
+            s.wheel(wheel, ms(1));
+            s.update(&frame((100 + step) as usize), ms(2), key);
+            let mut other = far.clone();
+            other[0] = "another view".into();
+            s.update(&other, ms(18), key);
+            assert!(s.layer(ms(18)).is_none());
         }
     }
 
