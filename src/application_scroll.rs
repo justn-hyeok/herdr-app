@@ -76,9 +76,18 @@ fn detect<R: PartialEq>(
             }
             let first = run;
             let mut anchors = HashSet::new();
-            while run < end && matches(run) {
-                if let Some(key) = keys[run] {
-                    anchors.insert(key);
+            while run < end {
+                if matches(run) {
+                    if let Some(key) = keys[run] {
+                        anchors.insert(key);
+                    }
+                } else {
+                    // Hover highlights recolor a row without changing its text.
+                    // Such a row continues a run but is not evidence for it.
+                    let from = run as isize + delta;
+                    let recolored = from >= start as isize && from < end as isize
+                        && keys[run].is_some() && keys[run] == anchor(&old[from as usize]);
+                    if !recolored { break; }
                 }
                 run += 1;
             }
@@ -245,7 +254,7 @@ impl<R: Clone + PartialEq> ApplicationScroll<R> {
         &mut self,
         rows: &[R],
         now: Duration,
-        anchor: impl FnMut(&R) -> Option<u64>,
+        mut anchor: impl FnMut(&R) -> Option<u64>,
         mut overlay: impl FnMut(&R, &R) -> bool,
         uncover: impl FnMut(&R, &R, &R) -> Option<(R, bool)>,
     ) -> Option<ScrollRegion> {
@@ -256,7 +265,7 @@ impl<R: Clone + PartialEq> ApplicationScroll<R> {
         let detected = self
             .intent
             .filter(|(_, deadline)| now <= *deadline)
-            .and_then(|(direction, _)| detect(&self.previous, rows, direction, anchor));
+            .and_then(|(direction, _)| detect(&self.previous, rows, direction, &mut anchor));
         let observed = detected.clone();
         if let Some(scroll) = detected {
             let edge = self.covered_edge(&scroll, rows, uncover);
@@ -342,10 +351,18 @@ impl<R: Clone + PartialEq> ApplicationScroll<R> {
         } else if let Some(motion) = &mut self.motion {
             let layer = &mut motion.layer;
             let mut changed = 0;
+            let mut recolored = Vec::new();
             let keep = rows.len() == self.previous.len() && layer.region.clone().all(|at| {
-                let base = &layer.rows[(at as isize - layer.first_row) as usize];
+                let index = (at as isize - layer.first_row) as usize;
+                let base = &layer.rows[index];
                 // A fixed overlay that did not repaint is not a change.
                 if base == &rows[at] || rows[at] == self.previous[at] {
+                    return true;
+                }
+                // Hover can recolor a moving row between two scroll steps.
+                let text = anchor(&rows[at]);
+                if text.is_some() && text == anchor(base) {
+                    recolored.push((index, at));
                     return true;
                 }
                 changed += 1;
@@ -354,6 +371,12 @@ impl<R: Clone + PartialEq> ApplicationScroll<R> {
             if !keep {
                 // An unrelated redraw is not evidence of scrolling.
                 self.motion = None;
+            } else if !recolored.is_empty() {
+                let mut buffer = layer.rows.to_vec();
+                for (index, at) in recolored {
+                    buffer[index] = rows[at].clone();
+                }
+                layer.rows = buffer.into();
             }
         }
         self.previous.clear();
@@ -693,6 +716,28 @@ mod tests {
             }
             assert!(s.layer(ms(2 + 7 * 16 + 160)).is_none());
         }
+    }
+
+    #[test]
+    fn a_recolored_row_does_not_split_the_transcript() {
+        let text = |row: &String| key(&row.replace("<hover>", ""));
+        let hover = |first| {
+            let mut rows = frame(first);
+            rows[6].push_str("<hover>");
+            rows
+        };
+        let found = detect(&hover(100), &hover(97), -1, text).unwrap();
+        assert_eq!(found, ScrollRegion { rows: 1..13, delta: -3 });
+
+        // Recoloring without a scroll moves with its row and keeps the motion.
+        let mut s = started();
+        s.wheel(3, ms(1));
+        s.update(&frame(97), ms(2), text);
+        let before = s.layer(ms(20)).unwrap();
+        s.update(&hover(97), ms(20), text);
+        let after = s.layer(ms(20)).unwrap();
+        assert_eq!(after.offset_rows, before.offset_rows);
+        assert_eq!(after.rows[(6 - after.first_row) as usize], hover(97)[6]);
     }
 
     #[test]
