@@ -348,6 +348,61 @@ fn uncover_application_row(covered: &ApplicationRow, text: &ApplicationRow, row:
 /// Blank cells allowed between the words of one overlay.
 const OVERLAY_GAP: usize = 2;
 
+/// Columns that stay put beside scrolling text must not decide which rows moved.
+/// Blank them in the rows used to follow the text; painting draws them fixed.
+fn hide_fixed_columns(rows: &mut [ApplicationRow]) {
+    hide_application_side_panel(rows);
+    hide_application_scrollbar(rows);
+}
+
+/// A side panel on the right has its own background from the same column to
+/// the edge in every row of the screen.
+fn hide_application_side_panel(rows: &mut [ApplicationRow]) {
+    const MIN_COLUMNS: usize = 10;
+    let start = |row: &ApplicationRow| {
+        let bg = row.0.last()?.bg?;
+        let start = row.0.iter().rposition(|c| c.bg != Some(bg))? + 1;
+        Some((start, row.0.len(), bg))
+    };
+    let Some(panel) = rows.first().and_then(start) else { return };
+    let (from, columns, bg) = panel;
+    if columns - from < MIN_COLUMNS || (columns - from) * 5 > columns * 2
+        || rows.iter().any(|row| start(row) != Some(panel)) { return; }
+    for row in rows {
+        if row.0[from..].iter().all(blank_application_cell) { continue; }
+        let mut cells = (*row.0).clone();
+        cells[from..].fill(vt::Cell { bg: Some(bg), ..Default::default() });
+        row.0 = Rc::new(cells);
+    }
+}
+
+/// A scrollbar in the last column stays put while the text beside it moves.
+/// Blank it in the rows used to follow the text; painting then draws it fixed.
+/// A plain border has one style; a scrollbar has a track and a thumb.
+fn hide_application_scrollbar(rows: &mut [ApplicationRow]) {
+    const MIN_ROWS: usize = 5;
+    let bar = |row: &ApplicationRow| row.0.last()
+        .filter(|c| matches!(c.text.as_str(), "│" | "┃" | "║" | "█" | "▐" | "▌" | "▕" | "▏" | "┆" | "┊" | "░" | "▒" | "▓" | "╻" | "╹" | "╽" | "╿")).cloned();
+    let mut start = 0;
+    while start < rows.len() {
+        let Some(first) = bar(&rows[start]) else { start += 1; continue };
+        let mut end = start + 1;
+        let mut styles = false;
+        while let Some(cell) = rows.get(end).and_then(bar) {
+            styles |= cell != first;
+            end += 1;
+        }
+        if styles && end - start >= MIN_ROWS {
+            for row in &mut rows[start..end] {
+                let mut cells = (*row.0).clone();
+                if let Some(last) = cells.last_mut() { *last = vt::Cell { bg: last.bg, ..Default::default() }; }
+                row.0 = Rc::new(cells);
+            }
+        }
+        start = end;
+    }
+}
+
 fn application_row_anchor(row: &ApplicationRow) -> Option<u64> {
     use std::hash::{Hash, Hasher};
     let row = &row.0;
@@ -3134,6 +3189,7 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, f
             let mut rows = std::mem::take(&mut g.application_rows);
             rows.clear();
             rows.extend(frame.rows.iter().cloned().map(ApplicationRow));
+            hide_fixed_columns(&mut rows);
             g.application_scroll.update_covered(&rows, now, application_row_anchor, application_overlay_row, uncover_application_row);
             g.application_rows = rows;
         }
@@ -5136,6 +5192,50 @@ mod tests {
         assert!(uncover_application_row(&covered, &row("line 6"), &covered).is_none());
         assert!(uncover_application_row(&row("line 7"), &row("line 6"), &covered).is_none());
         assert!(!uncover_application_row(&row(button), &row(""), &covered).unwrap().1);
+    }
+
+    #[test]
+    fn only_a_full_height_side_panel_is_hidden() {
+        use super::*;
+        let rows = |from: usize, height: usize, title: &str| -> Vec<ApplicationRow> {
+            let mut vt = Vt::new(60, 8);
+            for y in 0..8 {
+                vt.write(format!("\x1b[{};1H\x1b[40mline {y}\x1b[K", y + 1).as_bytes());
+                if y < height { vt.write(format!("\x1b[{};{}H\x1b[44m{title}\x1b[K", y + 1, from + 1).as_bytes()); }
+            }
+            vt.frame().rows.into_iter().map(ApplicationRow).collect()
+        };
+        let hidden = |mut a: Vec<ApplicationRow>, mut b: Vec<ApplicationRow>| {
+            hide_fixed_columns(&mut a);
+            hide_fixed_columns(&mut b);
+            assert!(a[0].0[0].text == "l" && a[0].0[59].bg.is_some());
+            a.iter().zip(&b).all(|(a, b)| a == b)
+        };
+        assert!(hidden(rows(40, 8, "one"), rows(40, 8, "two")));
+        assert!(!hidden(rows(40, 7, "one"), rows(40, 7, "two")));
+        assert!(!hidden(rows(20, 8, "one"), rows(20, 8, "two")));
+        assert!(!hidden(rows(54, 8, "one"), rows(54, 8, "two")));
+    }
+
+    #[test]
+    fn only_a_scrollbar_is_hidden_from_the_last_column() {
+        use super::*;
+        let rows = |thumb: Option<usize>, height: usize| -> Vec<ApplicationRow> {
+            let mut vt = Vt::new(20, 8);
+            for y in 0..height {
+                vt.write(format!("\x1b[{};1Hline {y}\x1b[{};20H{}", y + 1, y + 1, if thumb == Some(y) { "┃" } else { "│" }).as_bytes());
+            }
+            vt.frame().rows.into_iter().map(ApplicationRow).collect()
+        };
+        let hidden = |mut r: Vec<ApplicationRow>| { hide_application_scrollbar(&mut r); r.iter().all(|r| r.0[19].text.is_empty()) };
+        assert!(hidden(rows(Some(2), 8)));
+        assert!(!hidden(rows(None, 8)));
+        assert!(!hidden(rows(Some(2), 4)));
+        let (mut a, mut b) = (rows(Some(2), 8), rows(Some(3), 8));
+        assert!(a[2] != b[2]);
+        hide_application_scrollbar(&mut a);
+        hide_application_scrollbar(&mut b);
+        assert!(a.iter().zip(&b).all(|(a, b)| a == b));
     }
 
     #[gpui::test]
