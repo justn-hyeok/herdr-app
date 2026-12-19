@@ -321,6 +321,33 @@ fn application_overlay_row(base: &ApplicationRow, current: &ApplicationRow) -> b
         .all(|(old, new)| same_application_cell(old, new) || (new.bg.is_some() && new.bg != old.bg))
 }
 
+/// When `covered` can be `text` under a small overlay, return `row` with the
+/// overlay's cells blank, and whether the text around it proves the match.
+fn uncover_application_row(covered: &ApplicationRow, text: &ApplicationRow, row: &ApplicationRow) -> Option<(ApplicationRow, bool)> {
+    let (covered, text) = (&covered.0, &text.0);
+    if covered.len() != text.len() || covered.len() != row.0.len() { return None; }
+    let over: Vec<usize> = (0..covered.len()).filter(|&x| !same_application_cell(&covered[x], &text[x])).collect();
+    if over.is_empty() || over.len() * 2 > covered.len() { return None; }
+    let sure = if over.iter().all(|&x| covered[x].bg.is_some() && covered[x].bg != text[x].bg) {
+        text.iter().any(|c| !blank_application_cell(c))
+    } else {
+        // Without a background, accept one label-sized span and ask for more text.
+        if over.len() < 5 || over.windows(2).any(|w| w[1] - w[0] > OVERLAY_GAP + 1) { return None; }
+        let span = over[0]..=over[over.len() - 1];
+        (0..text.len()).filter(|x| !span.contains(x) && text[*x].text.chars().any(char::is_alphanumeric)).count() >= 3
+    };
+    let mut cells = (*row.0).clone();
+    for x in over {
+        if cells[x].bg.is_some() && cells[x].bg != text[x].bg || cells[x] == covered[x] {
+            cells[x] = vt::Cell { bg: text[x].bg, ..Default::default() };
+        }
+    }
+    Some((ApplicationRow(Rc::new(cells)), sure))
+}
+
+/// Blank cells allowed between the words of one overlay.
+const OVERLAY_GAP: usize = 2;
+
 fn application_row_anchor(row: &ApplicationRow) -> Option<u64> {
     use std::hash::{Hash, Hasher};
     let row = &row.0;
@@ -3107,7 +3134,7 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, f
             let mut rows = std::mem::take(&mut g.application_rows);
             rows.clear();
             rows.extend(frame.rows.iter().cloned().map(ApplicationRow));
-            g.application_scroll.update_with_overlays(&rows, now, application_row_anchor, application_overlay_row);
+            g.application_scroll.update_covered(&rows, now, application_row_anchor, application_overlay_row, uncover_application_row);
             g.application_rows = rows;
         }
         g.application_scroll.layer(now)
@@ -3368,10 +3395,21 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, f
             while x < row.len() {
                 if same_application_cell(&base[x], &row[x]) { x += 1; continue; }
                 let from = x;
-                while x < row.len() && !same_application_cell(&base[x], &row[x]) { x += 1; }
+                while x < row.len() {
+                    if !same_application_cell(&base[x], &row[x]) { x += 1; continue; }
+                    // Keep moving text out of the spaces between an overlay's words.
+                    let next = (x + 1..row.len().min(x + 1 + OVERLAY_GAP)).find(|&n| !same_application_cell(&base[n], &row[n]));
+                    match next {
+                        Some(next) if row[x..next].iter().all(blank_application_cell) => x = next,
+                        _ => break,
+                    }
+                }
+                // Text can pass under an overlay that has no background of its own.
+                let opaque = settings.terminal_opacity == 1. && x < row.len() && row[from..x].iter().any(|c| c.bg.is_none());
                 let runs = visual.as_ref().map(|v| bidi_visual_runs(&v.map, from, x - 1));
                 for &(left, right) in runs.as_deref().unwrap_or(&[(from, x - 1)]) {
                     let clip = Bounds::new(at(left, y), size(cell.width * (right + 1 - left) as f32, cell.height));
+                    if opaque { window.paint_quad(fill(snap_box(clip), hsla(frame.bg))); }
                     window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
                         paint_row(&painted[y], at(0, y), true, window, cx);
                     });
@@ -5072,6 +5110,32 @@ mod tests {
         assert_eq!(layer.offset_rows, -3.0);
         assert!(!layer.region.contains(&(frame.cursor_cell.unwrap().1 as usize)));
         assert!(vt.mouse_tracking() && vt.alt_screen());
+    }
+
+    #[test]
+    fn uncovering_a_row_removes_only_a_small_background_overlay() {
+        use super::*;
+        let row = |s: &str| {
+            let mut vt = Vt::new(40, 1);
+            vt.write(s.as_bytes());
+            ApplicationRow(vt.frame().rows[0].clone())
+        };
+        let button = "\x1b[1;25H\x1b[44m Jump down \x1b[0m";
+        let covered = row(&format!("line 7{button}"));
+        assert!(uncover_application_row(&covered, &row("line 7"), &row(&format!("line 8{button}"))).unwrap().0 == row("line 8"));
+        assert!(uncover_application_row(&covered, &row("line 7"), &row("line 8")).unwrap().0 == row("line 8"));
+        assert!(uncover_application_row(&covered, &row("line 6"), &covered).is_none());
+        assert!(uncover_application_row(&row("line 7"), &row("line 7"), &covered).is_none());
+        assert!(uncover_application_row(&row("\x1b[44m\x1b[2K status"), &row(""), &covered).is_none());
+
+        // The same button without a background.
+        let button = "\x1b[1;25H\x1b[34mJump to end\x1b[0m";
+        let covered = row(&format!("line 7{button}"));
+        let (clean, sure) = uncover_application_row(&covered, &row("line 7"), &row(&format!("line 8{button}"))).unwrap();
+        assert!(sure && clean == row("line 8"));
+        assert!(uncover_application_row(&covered, &row("line 6"), &covered).is_none());
+        assert!(uncover_application_row(&row("line 7"), &row("line 6"), &covered).is_none());
+        assert!(!uncover_application_row(&row(button), &row(""), &covered).unwrap().1);
     }
 
     #[gpui::test]

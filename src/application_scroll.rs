@@ -130,6 +130,8 @@ pub struct ApplicationScroll<R> {
     previous: Vec<R>,
     intent: Option<(isize, Duration)>,
     motion: Option<Motion<R>>,
+    /// Edge row known to hold scrolling text under a fixed overlay.
+    covered: Option<usize>,
 }
 
 impl<R> Default for ApplicationScroll<R> {
@@ -138,6 +140,7 @@ impl<R> Default for ApplicationScroll<R> {
             previous: Vec::new(),
             intent: None,
             motion: None,
+            covered: None,
         }
     }
 }
@@ -159,6 +162,7 @@ impl<R: Clone + PartialEq> ApplicationScroll<R> {
     pub fn reset(&mut self) {
         self.finish();
         self.previous.clear();
+        self.covered = None;
     }
 
     fn advance(&mut self, now: Duration) {
@@ -182,14 +186,68 @@ impl<R: Clone + PartialEq> ApplicationScroll<R> {
         self.update_with_overlays(rows, now, anchor, |_, _| false)
     }
 
-    /// A small background-backed overlay may repaint inside the moving area.
-    /// Its caller paints those changed cells at their fixed screen positions.
+    #[cfg(test)]
     pub fn update_with_overlays(
         &mut self,
         rows: &[R],
         now: Duration,
         anchor: impl FnMut(&R) -> Option<u64>,
+        overlay: impl FnMut(&R, &R) -> bool,
+    ) -> Option<ScrollRegion> {
+        self.update_covered(rows, now, anchor, overlay, |_, _, _| None::<(R, bool)>)
+    }
+
+    /// An overlay beside the moving rows (a jump-to-bottom button) can share
+    /// its row with scrolling text. That text belongs to the region; leaving
+    /// it out makes the edge jump ahead of the rows next to it.
+    /// Returns the row and its uncovered text in the new and previous frames.
+    fn covered_edge(
+        &mut self,
+        scroll: &ScrollRegion,
+        rows: &[R],
+        mut uncover: impl FnMut(&R, &R, &R) -> Option<(R, bool)>,
+    ) -> Option<(usize, R, R)> {
+        let below = Some(scroll.rows.end).filter(|y| *y < rows.len());
+        let above = scroll.rows.start.checked_sub(1);
+        for y in [below, above].into_iter().flatten() {
+            let inside = |at: isize| (at >= 0 && scroll.rows.contains(&(at as usize))).then_some(at as usize);
+            let found = if let Some(from) = inside(y as isize + scroll.delta) {
+                let text = &self.previous[from];
+                uncover(&rows[y], text, &self.previous[y])
+                    .map(|(old, sure)| (text.clone(), old, sure))
+            } else if let Some(to) = inside(y as isize - scroll.delta) {
+                let text = &rows[to];
+                uncover(&self.previous[y], text, &rows[y])
+                    .map(|(new, sure)| (new, text.clone(), sure))
+            } else {
+                None
+            };
+            let known = self.covered == Some(y)
+                || self.motion.as_ref().is_some_and(|m| m.layer.region.contains(&y));
+            match found {
+                // Blank text alone cannot tell a covered row from fixed chrome.
+                Some((new, old, sure)) if sure || known => {
+                    self.covered = Some(y);
+                    return Some((y, new, old));
+                }
+                None if self.covered == Some(y) => self.covered = None,
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// A small background-backed overlay may repaint inside the moving area.
+    /// Its caller paints those changed cells at their fixed screen positions.
+    /// `uncover(covered, text, row)` returns `row` without the overlay when
+    /// `covered` can be `text` plus an overlay, and whether that is certain.
+    pub fn update_covered(
+        &mut self,
+        rows: &[R],
+        now: Duration,
+        anchor: impl FnMut(&R) -> Option<u64>,
         mut overlay: impl FnMut(&R, &R) -> bool,
+        uncover: impl FnMut(&R, &R, &R) -> Option<(R, bool)>,
     ) -> Option<ScrollRegion> {
         self.advance(now);
         if self.previous == rows {
@@ -200,78 +258,103 @@ impl<R: Clone + PartialEq> ApplicationScroll<R> {
             .filter(|(_, deadline)| now <= *deadline)
             .and_then(|(direction, _)| detect(&self.previous, rows, direction, anchor));
         let observed = detected.clone();
-        if let Some(mut scroll) = detected {
+        if let Some(scroll) = detected {
+            let edge = self.covered_edge(&scroll, rows, uncover);
+            let new = |y: usize| match &edge {
+                Some((at, text, _)) if *at == y => text,
+                _ => &rows[y],
+            };
+            let previous = |y: usize| match &edge {
+                Some((at, _, text)) if *at == y => text,
+                _ => &self.previous[y],
+            };
+            let mut wide = scroll.rows.clone();
+            if let Some((y, _, _)) = &edge {
+                wide = wide.start.min(*y)..wide.end.max(y + 1);
+            }
             let prior = self.motion.take().filter(|m| {
                 let old = &m.layer.region;
-                // A fixed overlay or changing blank edges can split a transcript.
-                // Keep the already moving part instead of restarting its curve
-                // at a whole-row position. Newly included rows stay immediate
-                // until this motion settles; they have no previous offset.
-                let shared = old.start.max(scroll.rows.start)..old.end.min(scroll.rows.end);
-                if !shared.is_empty() {
-                    scroll.rows = shared;
-                    true
-                } else {
-                    false
-                }
+                old.start.max(wide.start) < old.end.min(wide.end)
             });
-            let (first, old, offset, velocity) = match prior {
-                Some(m) => (m.layer.first_row, m.layer.rows, m.layer.offset_rows, m.animation.sample(now).1),
-                None => (
-                    scroll.rows.start as isize,
-                    Rc::from(&self.previous[scroll.rows.clone()]),
-                    0.0,
-                    0.0,
-                ),
-            };
-            let offset = offset + scroll.delta as f64;
-            if offset.abs() > 1e-9 && offset.abs() < scroll.rows.len() as f64 {
-                let top = scroll.rows.start as isize - offset.max(0.0).ceil() as isize;
-                let bottom = scroll.rows.end as isize + (-offset).max(0.0).ceil() as isize;
-                let mut buffer = Vec::with_capacity((bottom - top) as usize);
-                for at in top..bottom {
-                    let value = if scroll.rows.contains(&(at as usize)) && at >= 0 {
-                        rows.get(at as usize)
-                    } else {
-                        let old_at = at + scroll.delta - first;
-                        (old_at >= 0).then(|| old.get(old_at as usize)).flatten()
-                    };
-                    let Some(value) = value else {
-                        buffer.clear();
-                        break;
-                    };
-                    buffer.push(value.clone());
+            // A fixed overlay can split a transcript. If the larger region
+            // cannot be shown, keep the already moving part instead of
+            // restarting its curve at a whole-row position.
+            let mut narrow = wide.clone();
+            if let Some(m) = &prior {
+                let old = &m.layer.region;
+                narrow = old.start.max(wide.start)..old.end.min(wide.end);
+                // Equal blank rows hide the edges of one step. Keep the rows
+                // that moved before while they still agree with this shift;
+                // otherwise the region could only shrink during a gesture.
+                let both = old.start.min(wide.start)..old.end.max(wide.end);
+                let inside = |at: isize| (at >= 0 && both.contains(&(at as usize))).then_some(at as usize);
+                let agrees = |y: usize| {
+                    let from = inside(y as isize + scroll.delta).map(|from| new(y) == previous(from));
+                    let to = inside(y as isize - scroll.delta).map(|to| new(to) == previous(y));
+                    (from.is_some() || to.is_some()) && from.unwrap_or(true) && to.unwrap_or(true)
+                };
+                if both.clone().filter(|y| !wide.contains(y)).all(agrees) {
+                    wide = both;
                 }
-                if buffer.len() == (bottom - top) as usize {
+            }
+            for region in [wide, narrow] {
+                let (first, old, offset, velocity) = match &prior {
+                    Some(m) => (m.layer.first_row, m.layer.rows.clone(), m.layer.offset_rows, m.animation.sample(now).1),
+                    None => (
+                        region.start as isize,
+                        region.clone().map(|y| previous(y).clone()).collect(),
+                        0.0,
+                        0.0,
+                    ),
+                };
+                // Input can outrun the easing. Limit the lag to the rows on
+                // screen instead of dropping the motion, which would snap.
+                let limit = region.len() as f64 - 1.0;
+                let offset = (offset + scroll.delta as f64).clamp(-limit, limit);
+                if offset.abs() <= 1e-9 {
+                    continue;
+                }
+                let top = region.start as isize - offset.max(0.0).ceil() as isize;
+                let bottom = region.end as isize + (-offset).max(0.0).ceil() as isize;
+                let buffer: Option<Vec<R>> = (top..bottom)
+                    .map(|at| {
+                        if at >= 0 && region.contains(&(at as usize)) {
+                            Some(new(at as usize).clone())
+                        } else {
+                            let old_at = at + scroll.delta - first;
+                            (old_at >= 0).then(|| old.get(old_at as usize).cloned()).flatten()
+                        }
+                    })
+                    .collect();
+                if let Some(buffer) = buffer {
                     self.motion = Some(Motion {
                         layer: Layer {
-                            region: scroll.rows,
+                            region,
                             first_row: top,
                             rows: buffer.into(),
                             offset_rows: offset,
                         },
                         animation: ScrollAnimation::new(offset, 0.0, velocity, now),
                     });
+                    break;
                 }
             }
-        } else if self.motion.as_ref().is_some_and(|motion| {
-            if rows.len() != self.previous.len() {
-                return true;
-            }
+        } else if let Some(motion) = &mut self.motion {
+            let layer = &mut motion.layer;
             let mut changed = 0;
-            for at in motion.layer.region.clone() {
-                let base = &motion.layer.rows[(at as isize - motion.layer.first_row) as usize];
-                if base != &rows[at] {
-                    changed += 1;
-                    if changed > 2 || !overlay(base, &rows[at]) {
-                        return true;
-                    }
+            let keep = rows.len() == self.previous.len() && layer.region.clone().all(|at| {
+                let base = &layer.rows[(at as isize - layer.first_row) as usize];
+                // A fixed overlay that did not repaint is not a change.
+                if base == &rows[at] || rows[at] == self.previous[at] {
+                    return true;
                 }
+                changed += 1;
+                changed <= 2 && overlay(base, &rows[at])
+            });
+            if !keep {
+                // An unrelated redraw is not evidence of scrolling.
+                self.motion = None;
             }
-            false
-        }) {
-            // An unrelated redraw is not evidence of scrolling.
-            self.motion = None;
         }
         self.previous.clear();
         self.previous.extend_from_slice(rows);
@@ -542,8 +625,92 @@ mod tests {
         s.wheel(3, ms(62));
         assert_eq!(s.update(&paragraphs(94), ms(62), key).unwrap().rows, 1..18);
         let after = s.layer(ms(62)).unwrap();
-        assert_eq!(after.region, 2..18);
+        // Row 1 joins again and row 18 stays, although both were blank edges.
+        assert_eq!(after.region, 1..19);
         assert!((row_position(&before, "paragraph 103") - row_position(&after, "paragraph 103")).abs() < 1e-9);
+    }
+
+    fn uncover(covered: &String, text: &String, row: &String) -> Option<(String, bool)> {
+        (covered.strip_suffix("|button")? == text).then(|| (row.trim_end_matches("|button").to_owned(), !text.is_empty()))
+    }
+    fn button_frame(first: usize) -> Vec<String> {
+        let mut rows = frame(first);
+        rows[12].push_str("|button");
+        rows
+    }
+    fn covered_update(s: &mut ApplicationScroll<String>, rows: &[String], at: u64) {
+        s.update_covered(rows, ms(at), key, |base, row| row.strip_suffix("|button") == Some(base), uncover);
+    }
+
+    #[test]
+    fn text_sharing_its_row_with_a_button_moves_with_the_transcript() {
+        for (wheel, step) in [(3, -3isize), (-3, 3)] {
+            let mut s = ApplicationScroll::default();
+            covered_update(&mut s, &button_frame(100), 0);
+            let mut first = 100isize;
+            for at in [2, 32, 62, 92] {
+                let before = s.layer(ms(at));
+                s.wheel(wheel, ms(at));
+                first += step;
+                covered_update(&mut s, &button_frame(first as usize), at);
+                let after = s.layer(ms(at)).unwrap();
+                assert_eq!(after.region, 1..13);
+                assert!(!after.rows.iter().any(|r| r.contains("button")));
+                // Visible rows are consecutive and do not jump between updates.
+                for pair in after.rows.windows(2) {
+                    let n = |r: &String| r.rsplit(' ').next().unwrap().parse::<usize>().unwrap();
+                    assert_eq!(n(&pair[0]) + 1, n(&pair[1]));
+                }
+                if let Some(before) = before {
+                    let row = format!("chat row {}", first - step + 6);
+                    assert!((row_position(&before, &row) - row_position(&after, &row)).abs() < 1e-9);
+                }
+            }
+            // The button alone changing does not stop the motion.
+            covered_update(&mut s, &frame(first as usize), 100);
+            assert!(s.layer(ms(100)).is_some());
+            assert!(s.layer(ms(260)).is_none());
+        }
+    }
+
+    #[test]
+    fn fast_input_limits_the_lag_without_dropping_the_motion() {
+        for (wheel, step) in [(6, -6isize), (-6, 6)] {
+            let mut s = started();
+            let mut first = 100isize;
+            for i in 0..8 {
+                let at = 2 + i * 16;
+                s.wheel(wheel, ms(at));
+                first += step;
+                s.update(&frame(first as usize), ms(at), key);
+                let layer = s.layer(ms(at)).unwrap();
+                assert_eq!(layer.region, 1..13);
+                assert!(layer.offset_rows.abs() <= 11.0 && layer.offset_rows * step as f64 > 0.0);
+                for pair in layer.rows.windows(2) {
+                    let n = |r: &String| r.rsplit(' ').next().unwrap().parse::<usize>().unwrap();
+                    assert_eq!(n(&pair[0]) + 1, n(&pair[1]));
+                }
+            }
+            assert!(s.layer(ms(2 + 7 * 16 + 160)).is_none());
+        }
+    }
+
+    #[test]
+    fn a_fixed_row_beside_the_transcript_stays_fixed() {
+        let with_bar = |first, text: &str| {
+            let mut rows = frame(first);
+            rows[13] = format!("{text}|button");
+            rows
+        };
+        for bar in ["status", ""] {
+            let mut s = ApplicationScroll::default();
+            covered_update(&mut s, &with_bar(100, bar), 0);
+            for (at, first) in [(2, 97), (32, 94)] {
+                s.wheel(3, ms(at));
+                covered_update(&mut s, &with_bar(first, bar), at);
+                assert_eq!(s.layer(ms(at)).unwrap().region, 1..13);
+            }
+        }
     }
 
     #[test]
